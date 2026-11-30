@@ -682,10 +682,48 @@ def test_duplicate_message_has_contract_wording():
     assert str(excinfo.value) == (
         f"Study {STUDY_UID}: 2 image series have modality_key 'CT': "
         "1.2.3 ('CT abdomen'), 1.2.4 ('CT thorax'). Remove the wrong series, "
-        "or set general.submodalities: true and give each series a distinct "
+        "or set general.submodalities: true, add 'CT' to "
+        "general.submodality_modalities and give each series a distinct "
         "submodality (general.submodality_rules or the ' --- ' "
         "SeriesDescription suffix)."
     )
+
+
+def test_duplicate_message_for_listed_modality_keeps_original_wording():
+    config = _config(None, unmatched="warn")  # submodality_modalities=("MR",)
+    series_list = [
+        make_series("1.2.3", "MR", "Pancreas T1", study_uid=STUDY_UID),
+        make_series("1.2.4", "MR", "Pancreas T1 bis", study_uid=STUDY_UID),
+    ]
+
+    with pytest.raises(ValueError) as excinfo:
+        _validate(series_list, config)
+
+    message = str(excinfo.value)
+    assert message == (
+        f"Study {STUDY_UID}: 2 image series have modality_key 'MR': "
+        "1.2.3 ('Pancreas T1'), 1.2.4 ('Pancreas T1 bis'). Remove the wrong "
+        "series, or set general.submodalities: true and give each series a "
+        "distinct submodality (general.submodality_rules or the ' --- ' "
+        "SeriesDescription suffix)."
+    )
+    assert "submodality_modalities" not in message
+
+
+def test_duplicate_message_lists_every_unlisted_modality_once_in_order():
+    series_list = [
+        make_series("1.2.3", "CT", "CT abdomen", study_uid=STUDY_UID),
+        make_series("1.2.4", "CT", "CT thorax", study_uid=STUDY_UID),
+        make_series("1.2.5", "PT", "PET WB", study_uid=STUDY_UID),
+        make_series("1.2.6", "PT", "PET WB late", study_uid=STUDY_UID),
+    ]
+
+    with pytest.raises(ValueError) as excinfo:
+        _validate(series_list, SeriesIdentityConfig())
+
+    message = str(excinfo.value)
+    assert "add 'CT', 'PT' to general.submodality_modalities" in message
+    assert message.count("general.submodality_modalities") == 1
 
 
 def test_two_pt_series_raise_duplicate_modality_key():
