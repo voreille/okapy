@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -12,10 +11,10 @@ import pandas as pd
 from okapy.dicom.collector import DicomStudyCollector
 from okapy.dicom.conversion.builder import _build_identity_config, _build_walker
 from okapy.dicom.identity import (
-    build_series_identity,
+    _make_identity,
+    _resolve_submodality,
     find_duplicate_modality_keys,
     is_unmatched,
-    match_submodality_rules,
 )
 
 PREVIEW_COLUMNS = [
@@ -54,38 +53,34 @@ def preview_series_identities(
         raise NotADirectoryError(f"DICOM input directory does not exist: {input_dir}")
 
     collection = DicomStudyCollector(walker=walker).collect(input_dir)
-    no_submodality_config = dataclasses.replace(
-        identity_config, use_submodalities=False
-    )
 
     rows: list[dict[str, Any]] = []
 
     for study in collection.studies:
-        study_rows: list[dict[str, Any]] = []
-        identities = []
+        entries = []
 
         for series in study.image_series:
-            matches = match_submodality_rules(series, config=identity_config)
+            submodality, matched_by, matches = _resolve_submodality(
+                series, identity_config
+            )
             issues: list[str] = []
 
             if len(matches) > 1:
-                identity = build_series_identity(series, config=no_submodality_config)
-                matched_by = None
                 issues.append(f"multiple rules: {', '.join(matches)}")
-            else:
-                identity = build_series_identity(series, config=identity_config)
-                if matches:
-                    matched_by = f"rule:{matches[0]}"
-                elif identity.submodality is not None:
-                    matched_by = "separator"
-                else:
-                    matched_by = None
+            elif is_unmatched(series, submodality, config=identity_config):
+                issues.append("unmatched")
 
-                if is_unmatched(series, identity.submodality, config=identity_config):
-                    issues.append("unmatched")
+            entries.append((_make_identity(series, submodality), matched_by, issues))
 
-            identities.append(identity)
-            study_rows.append(
+        duplicate_keys = find_duplicate_modality_keys(
+            identity for identity, _, _ in entries
+        )
+
+        for identity, matched_by, issues in entries:
+            if identity.modality_key in duplicate_keys:
+                issues.append("duplicate modality_key")
+
+            rows.append(
                 {
                     "patient_id": identity.patient_id,
                     "study_instance_uid": identity.study_instance_uid,
@@ -95,18 +90,9 @@ def preview_series_identities(
                     "submodality": identity.submodality,
                     "modality_key": identity.modality_key,
                     "matched_by": matched_by,
-                    "issues": issues,
+                    "issue": "; ".join(issues) or None,
                 }
             )
-
-        duplicate_keys = find_duplicate_modality_keys(identities)
-
-        for row in study_rows:
-            issues = row.pop("issues")
-            if row["modality_key"] in duplicate_keys:
-                issues.append("duplicate modality_key")
-            row["issue"] = "; ".join(issues) if issues else None
-            rows.append(row)
 
     df = pd.DataFrame(rows, columns=PREVIEW_COLUMNS)
 

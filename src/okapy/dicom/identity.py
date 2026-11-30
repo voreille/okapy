@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 
 from okapy.core.models import SeriesIdentity
 from okapy.dicom.models import DicomSeries
@@ -15,9 +15,13 @@ RULE_TAGS_ALWAYS_AVAILABLE: frozenset[str] = frozenset(
     {"SeriesDescription", "Modality"}
 )
 
-SUBMODALITY_UNMATCHED_POLICIES: tuple[str, ...] = ("warn", "error")
+SubmodalityUnmatchedPolicy = Literal["warn", "error"]
+SUBMODALITY_UNMATCHED_POLICIES: tuple[str, ...] = get_args(SubmodalityUnmatchedPolicy)
 
 _RULE_NAME_PATTERN = re.compile(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*")
+
+# Space, hyphen, slash and U+2011 (non-breaking hyphen) all become "_".
+_SUBMODALITY_SEPARATORS = str.maketrans(dict.fromkeys(" -/\u2011", "_"))
 
 
 @dataclass(frozen=True)
@@ -34,7 +38,7 @@ class SeriesIdentityConfig:
     submodality_separator: str = " --- "
     submodality_modalities: tuple[str, ...] = ("MR",)
     submodality_rules: tuple[SubmodalityRule, ...] = ()
-    submodality_unmatched: Literal["warn", "error"] = "warn"
+    submodality_unmatched: SubmodalityUnmatchedPolicy = "warn"
 
 
 def parse_submodality_rules(
@@ -60,6 +64,7 @@ def parse_submodality_rules(
 
     readable = frozenset(readable_tags)
     rules: list[SubmodalityRule] = []
+    seen: set[str] = set()
 
     for name, tag_patterns in raw.items():
         name = str(name)
@@ -71,8 +76,9 @@ def parse_submodality_rules(
                 "(e.g. 'ADC', 'T2map', 'T1_Venous')."
             )
 
-        if any(rule.name == name for rule in rules):
+        if name in seen:
             raise ValueError(f"Submodality rule name {name!r} is used more than once.")
+        seen.add(name)
 
         if not isinstance(tag_patterns, Mapping) or not tag_patterns:
             raise ValueError(
@@ -119,11 +125,10 @@ def build_series_identity(
 ) -> SeriesIdentity:
     config = config or SeriesIdentityConfig()
 
-    submodality = get_series_submodality(
-        series,
-        config=config,
-    )
+    return _make_identity(series, get_series_submodality(series, config=config))
 
+
+def _make_identity(series: DicomSeries, submodality: str | None) -> SeriesIdentity:
     return SeriesIdentity(
         modality=series.modality,
         patient_id=series.patient_id,
@@ -145,10 +150,7 @@ def get_series_submodality(
     Raises ValueError if several rules match. Never logs.
     """
 
-    if not _uses_submodality(series, config):
-        return None
-
-    matches = match_submodality_rules(series, config=config)
+    submodality, _, matches = _resolve_submodality(series, config)
 
     if len(matches) > 1:
         raise ValueError(
@@ -157,13 +159,35 @@ def get_series_submodality(
             f"rules: {', '.join(matches)}."
         )
 
-    if matches:
-        return matches[0]
+    return submodality
 
-    return parse_submodality_from_series_description(
+
+def _resolve_submodality(
+    series: DicomSeries,
+    config: SeriesIdentityConfig,
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Return (submodality, matched_by, matching rule names); never raises.
+
+    matched_by is "rule:<NAME>", "separator" or None. Several matching rules
+    give no submodality; get_series_submodality turns that into an error.
+    """
+
+    matches = match_submodality_rules(series, config=config)
+
+    if len(matches) > 1:
+        return None, None, matches
+
+    if matches:
+        return matches[0], f"rule:{matches[0]}", matches
+
+    if not _uses_submodality(series, config):
+        return None, None, matches
+
+    submodality = parse_submodality_from_series_description(
         series.series_description,
         separator=config.submodality_separator,
     )
+    return submodality, "separator" if submodality else None, matches
 
 
 def match_submodality_rules(
@@ -204,55 +228,65 @@ def validate_study_series(
         build_series_identity(series, config=config) for series in series_list
     ]
 
-    if config.use_submodalities:
-        for series, identity in zip(series_list, identities):
-            if not is_unmatched(series, identity.submodality, config=config):
-                continue
+    for series, identity in zip(series_list, identities):
+        if not is_unmatched(series, identity.submodality, config=config):
+            continue
 
-            message = (
-                f"Series {series.series_instance_uid} "
-                f"({series.series_description!r}, modality "
-                f"{series.modality}) got no submodality: no submodality rule "
-                "matched and its SeriesDescription has no "
-                f"{config.submodality_separator!r} suffix."
-            )
+        message = (
+            f"Series {series.series_instance_uid} "
+            f"({series.series_description!r}, modality "
+            f"{series.modality}) got no submodality: no submodality rule "
+            "matched and its SeriesDescription has no "
+            f"{config.submodality_separator!r} suffix."
+        )
 
-            if config.submodality_unmatched == "error":
-                raise ValueError(message)
+        if config.submodality_unmatched == "error":
+            raise ValueError(message)
 
-            logger.warning(message)
+        logger.warning(message)
 
     duplicates = find_duplicate_modality_keys(identities)
 
     if duplicates:
-        study_uid = next(iter(duplicates.values()))[0].study_instance_uid
-        listed = "; ".join(
-            f"{len(members)} image series have modality_key {modality_key!r}: "
-            + ", ".join(
-                f"{identity.series_instance_uid} ({identity.series_description!r})"
-                for identity in members
-            )
-            for modality_key, members in duplicates.items()
-        )
-
-        unlisted = dict.fromkeys(
-            members[0].modality
-            for members in duplicates.values()
-            if members[0].modality not in config.submodality_modalities
-        )
-        add_modalities = (
-            f", add {', '.join(repr(m) for m in unlisted)} to "
-            "general.submodality_modalities"
-            if unlisted
-            else ""
-        )
-
         raise ValueError(
-            f"Study {study_uid}: {listed}. Remove the wrong series, or set "
-            f"general.submodalities: true{add_modalities} and give each series "
-            "a distinct submodality (general.submodality_rules or the "
-            f"{config.submodality_separator!r} SeriesDescription suffix)."
+            _duplicate_modality_key_message(
+                identities[0].study_instance_uid, duplicates, config
+            )
         )
+
+
+def _duplicate_modality_key_message(
+    study_uid: str | None,
+    duplicates: dict[str, list[SeriesIdentity]],
+    config: SeriesIdentityConfig,
+) -> str:
+    listed = "; ".join(
+        f"{len(members)} image series have modality_key {modality_key!r}: "
+        + ", ".join(
+            f"{identity.series_instance_uid} ({identity.series_description!r})"
+            for identity in members
+        )
+        for modality_key, members in duplicates.items()
+    )
+
+    unlisted = dict.fromkeys(
+        members[0].modality
+        for members in duplicates.values()
+        if members[0].modality not in config.submodality_modalities
+    )
+    add_modalities = (
+        f", add {', '.join(repr(m) for m in unlisted)} to "
+        "general.submodality_modalities"
+        if unlisted
+        else ""
+    )
+
+    return (
+        f"Study {study_uid}: {listed}. Remove the wrong series, or set "
+        f"general.submodalities: true{add_modalities} and give each series "
+        "a distinct submodality (general.submodality_rules or the "
+        f"{config.submodality_separator!r} SeriesDescription suffix)."
+    )
 
 
 def is_unmatched(
@@ -301,13 +335,7 @@ def parse_submodality_from_series_description(
 
 
 def normalize_submodality(value: str) -> str:
-    return (
-        value.strip()
-        .replace(" ", "_")
-        .replace("-", "_")
-        .replace("/", "_")
-        .replace("‑", "_")
-    )
+    return value.strip().translate(_SUBMODALITY_SEPARATORS)
 
 
 def _uses_submodality(series: DicomSeries, config: SeriesIdentityConfig) -> bool:
