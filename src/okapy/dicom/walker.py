@@ -7,6 +7,7 @@ from typing import Any
 
 import pydicom
 from pydicom.errors import InvalidDicomError
+from pydicom.multival import MultiValue
 
 from okapy.dicom.models import (
     ALLOWED_MODALITIES,
@@ -224,8 +225,8 @@ def _get_dicom_value(ds, name: str) -> Any:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="ignore")
 
-    # pydicom MultiValue behaves enough like a list for this conversion.
-    if isinstance(value, (list, tuple)):
+    # pydicom 3 MultiValue is a MutableSequence, not a list subclass.
+    if isinstance(value, (list, tuple, MultiValue)):
         return [_dicom_scalar_to_python(v) for v in value]
 
     return _dicom_scalar_to_python(value)
