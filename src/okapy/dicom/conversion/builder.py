@@ -8,7 +8,12 @@ from okapy.dicom.conversion.rtstruct import RTStructMaskConverter
 from okapy.dicom.conversion.seg import SegMaskConverter
 from okapy.dicom.conversion.step import DicomConversionStep
 from okapy.dicom.conversion.suv import PETSUVConverter
-from okapy.dicom.identity import SeriesIdentityConfig
+from okapy.dicom.identity import (
+    RULE_TAGS_ALWAYS_AVAILABLE,
+    SUBMODALITY_UNMATCHED_POLICIES,
+    SeriesIdentityConfig,
+    parse_submodality_rules,
+)
 from okapy.dicom.walker import DicomWalker
 
 
@@ -49,6 +54,7 @@ def build_dicom_conversion_step(
             extension=extension,
             check_reference_uid=bool(conversion.get("check_seg_reference_uid", True)),
         ),
+        identity_config=identity_config,
         continue_on_error=bool(conversion.get("continue_on_error", False)),
     )
 
@@ -56,8 +62,29 @@ def build_dicom_conversion_step(
 def _build_identity_config(
     general: dict[str, Any],
 ) -> SeriesIdentityConfig:
+    use_submodalities = bool(general.get("submodalities", False))
+
+    unmatched = general.get("submodality_unmatched", "warn")
+    if unmatched not in SUBMODALITY_UNMATCHED_POLICIES:
+        raise ValueError(
+            "general.submodality_unmatched must be 'warn' or 'error', "
+            f"got {unmatched!r}."
+        )
+
+    raw_rules = general.get("submodality_rules")
+    if raw_rules and not use_submodalities:
+        raise ValueError(
+            "general.submodality_rules is set but general.submodalities is "
+            "false; set general.submodalities: true to use submodality rules."
+        )
+
+    rules = parse_submodality_rules(
+        raw_rules,
+        readable_tags=RULE_TAGS_ALWAYS_AVAILABLE | set(_additional_dicom_tags(general)),
+    )
+
     return SeriesIdentityConfig(
-        use_submodalities=bool(general.get("submodalities", False)),
+        use_submodalities=use_submodalities,
         submodality_separator=str(general.get("submodality_separator", " --- ")),
         submodality_modalities=tuple(
             str(modality)
@@ -66,14 +93,20 @@ def _build_identity_config(
                 ["MR"],
             )
         ),
+        submodality_rules=rules,
+        submodality_unmatched=unmatched,
     )
 
 
 def _build_walker(
     general: dict[str, Any],
 ) -> DicomWalker:
-    additional_tags = general.get("additional_dicom_tags") or []
-
     return DicomWalker(
-        additional_dicom_tags=[str(tag) for tag in additional_tags],
+        additional_dicom_tags=_additional_dicom_tags(general),
     )
+
+
+def _additional_dicom_tags(
+    general: dict[str, Any],
+) -> list[str]:
+    return [str(tag) for tag in general.get("additional_dicom_tags") or []]

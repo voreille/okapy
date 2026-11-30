@@ -15,6 +15,7 @@ from okapy.dicom.conversion.image import SimpleITKImageSeriesConverter
 from okapy.dicom.conversion.rtstruct import RTStructMaskConverter
 from okapy.dicom.conversion.seg import SegMaskConverter
 from okapy.dicom.conversion.suv import PETSUVConverter
+from okapy.dicom.identity import SeriesIdentityConfig, validate_study_series
 from okapy.dicom.models import DicomSeries, DicomStudy
 
 
@@ -46,6 +47,7 @@ class DicomConversionStep:
         pet_converter: PETSUVConverter,
         rtstruct_converter: RTStructMaskConverter,
         seg_converter: SegMaskConverter,
+        identity_config: SeriesIdentityConfig | None = None,
         continue_on_error: bool = False,
     ) -> None:
         self.collector = collector
@@ -53,6 +55,12 @@ class DicomConversionStep:
         self.pet_converter = pet_converter
         self.rtstruct_converter = rtstruct_converter
         self.seg_converter = seg_converter
+        # Fall back to the converters' config so validation and conversion agree.
+        self.identity_config = (
+            identity_config
+            or getattr(image_converter, "identity_config", None)
+            or SeriesIdentityConfig()
+        )
         self.continue_on_error = continue_on_error
 
     def run(
@@ -108,7 +116,13 @@ class DicomConversionStep:
         output_dir: Path,
         labels: list[str] | None = None,
     ) -> StudyVolumes:
-        """Convert one grouped DICOM study."""
+        """Convert one grouped DICOM study.
+
+        The study's image series are validated first (submodality policy,
+        duplicate modality_key), before any output is written.
+        """
+
+        validate_study_series(study.image_series, config=self.identity_config)
 
         output_dir = Path(output_dir)
         image_output_dir = output_dir / "images"
